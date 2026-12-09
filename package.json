@@ -1,0 +1,13 @@
+
+{
+  "name": "muzan-editor",
+  "version": "1.0.0",
+  "description": "MuzanEditor AI Video Generator",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^5.1.0"
+  }
+}
