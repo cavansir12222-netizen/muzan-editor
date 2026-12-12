@@ -30,25 +30,11 @@ const OUTPUTS = path.join(ROOT, "outputs");
 fs.mkdirSync(UPLOADS, { recursive: true });
 fs.mkdirSync(OUTPUTS, { recursive: true });
 
-// Dosya uzantısı kontrolü
-function validFile(file) {
-  const ext = path.extname(file.originalname).toLowerCase();
-
-  if (file.fieldname === "video") {
-    return [".mp4", ".mov", ".m4v", ".webm", ".mkv"].includes(ext);
-  }
-
-  if (file.fieldname === "audio") {
-    return [".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"].includes(ext);
-  }
-
-  return false;
-}
-
+// Dosya yükleme: MIME ve uzantı filtresi YOK
 const storage = multer.diskStorage({
   destination: (req, file, cb) => cb(null, UPLOADS),
   filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase();
+    const ext = path.extname(file.originalname).toLowerCase() || ".bin";
     cb(null, crypto.randomUUID() + ext);
   }
 });
@@ -56,14 +42,8 @@ const storage = multer.diskStorage({
 const upload = multer({
   storage,
   limits: {
-    fileSize: 500 * 1024 * 1024
-  },
-  fileFilter: (req, file, cb) => {
-    if (validFile(file)) {
-      return cb(null, true);
-    }
-
-    cb(new Error("Desteklenmeyen dosya uzantısı: " + file.originalname));
+    fileSize: 500 * 1024 * 1024,
+    files: 5
   }
 });
 
@@ -80,10 +60,10 @@ app.get("/test-ai", (req, res) => {
 
 // Süre belirleme
 function getDuration(prompt, requested) {
-  const requestedNumber = Number(requested);
+  const number = Number(requested);
 
-  if (Number.isFinite(requestedNumber) && requestedNumber > 0) {
-    return Math.min(20, Math.max(1, requestedNumber));
+  if (Number.isFinite(number) && number > 0) {
+    return Math.min(20, Math.max(1, number));
   }
 
   const match = prompt.match(
@@ -95,7 +75,7 @@ function getDuration(prompt, requested) {
     : 20;
 }
 
-// Basit efekt sistemi
+// Basit FFmpeg efektleri
 function makeFilters(prompt, format) {
   const p = prompt.toLowerCase();
 
@@ -149,116 +129,136 @@ function makeFilters(prompt, format) {
   return filters.join(",");
 }
 
+// Dosya temizliği
+function removeFile(file) {
+  if (!file?.path) return;
+
+  try {
+    fs.unlinkSync(file.path);
+  } catch (_) {}
+}
+
 // Video oluşturma
-app.post(
-  "/generate",
-  upload.fields([
-    { name: "video", maxCount: 1 },
-    { name: "audio", maxCount: 1 }
-  ]),
-  (req, res) => {
-    const video = req.files?.video?.[0];
-    const audio = req.files?.audio?.[0];
+app.post("/generate", upload.any(), (req, res) => {
+  const files = req.files || [];
 
-    if (!video) {
-      return res.status(400).json({
-        error: "Video dosyası bulunamadı."
-      });
-    }
+  const video = files.find(file => file.fieldname === "video");
+  const audio = files.find(file => file.fieldname === "audio");
 
-    const prompt = String(req.body.prompt || "");
-    const format = String(req.body.format || "tiktok");
-
-    if (!prompt.trim()) {
-      return res.status(400).json({
-        error: "Edit komutu gerekli."
-      });
-    }
-
-    const duration = getDuration(prompt, req.body.duration);
-    const id = crypto.randomUUID();
-    const output = path.join(OUTPUTS, id + ".mp4");
-
-    const args = ["-y", "-i", video.path];
-
-    if (audio) {
-      args.push("-stream_loop", "-1", "-i", audio.path);
-    }
-
-    args.push(
-      "-map", "0:v:0",
-      "-vf", makeFilters(prompt, format),
-      "-c:v", "libx264",
-      "-preset", "ultrafast",
-      "-crf", "23",
-      "-pix_fmt", "yuv420p"
-    );
-
-    if (audio) {
-      args.push("-map", "1:a:0");
-    } else {
-      args.push("-map", "0:a?");
-    }
-
-    args.push(
-      "-c:a", "aac",
-      "-b:a", "160k",
-      "-t", String(duration),
-      "-movflags", "+faststart",
-      output
-    );
-
-    const process = spawn(ffmpeg, args);
-    let errorOutput = "";
-
-    function cleanup() {
-      for (const file of [video.path, audio?.path]) {
-        if (file) {
-          try {
-            fs.unlinkSync(file);
-          } catch (_) {}
-        }
-      }
-    }
-
-    process.stderr.on("data", data => {
-      errorOutput += data.toString();
+  if (!video) {
+    files.forEach(removeFile);
+    return res.status(400).json({
+      error: "Video dosyası bulunamadı. Form alanı video olmalı."
     });
+  }
 
-    process.on("error", error => {
-      cleanup();
-      console.error(error);
+  if (!ffmpeg) {
+    files.forEach(removeFile);
+    return res.status(500).json({
+      error: "FFmpeg sunucuda bulunamadı."
+    });
+  }
+
+  const prompt = String(req.body.prompt || "");
+  const format = String(req.body.format || "tiktok");
+
+  if (!prompt.trim()) {
+    files.forEach(removeFile);
+    return res.status(400).json({
+      error: "Edit komutu gerekli."
+    });
+  }
+
+  const duration = getDuration(prompt, req.body.duration);
+  const id = crypto.randomUUID();
+  const output = path.join(OUTPUTS, id + ".mp4");
+
+  const args = ["-y", "-i", video.path];
+
+  if (audio) {
+    args.push("-stream_loop", "-1", "-i", audio.path);
+  }
+
+  args.push(
+    "-map", "0:v:0",
+    "-vf", makeFilters(prompt, format),
+    "-c:v", "libx264",
+    "-preset", "ultrafast",
+    "-crf", "23",
+    "-pix_fmt", "yuv420p"
+  );
+
+  if (audio) {
+    args.push("-map", "1:a:0");
+  } else {
+    args.push("-map", "0:a?");
+  }
+
+  args.push(
+    "-c:a", "aac",
+    "-b:a", "160k",
+    "-t", String(duration),
+    "-movflags", "+faststart",
+    output
+  );
+
+  console.log("Video işleme başladı:", video.originalname);
+  console.log("Müzik:", audio ? audio.originalname : "Orijinal ses");
+  console.log("Süre:", duration);
+
+  let errorOutput = "";
+  let finished = false;
+
+  const process = spawn(ffmpeg, args);
+
+  function cleanup() {
+    files.forEach(removeFile);
+  }
+
+  process.stderr.on("data", data => {
+    errorOutput += data.toString();
+  });
+
+  process.on("error", error => {
+    if (finished) return;
+    finished = true;
+    cleanup();
+
+    console.error(error);
+
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: "FFmpeg başlatılamadı."
+      });
+    }
+  });
+
+  process.on("close", code => {
+    if (finished) return;
+    finished = true;
+    cleanup();
+
+    if (code !== 0 || !fs.existsSync(output)) {
+      console.error(errorOutput.slice(-3000));
 
       if (!res.headersSent) {
         res.status(500).json({
-          error: "FFmpeg başlatılamadı."
+          error: "Video işlenemedi. Sunucu işlem hatası."
         });
       }
+
+      return;
+    }
+
+    console.log("Video tamamlandı:", id);
+
+    res.json({
+      success: true,
+      duration,
+      downloadUrl: `https://${req.get("host")}/download/${id}`
     });
-
-    process.on("close", code => {
-      cleanup();
-
-      if (code !== 0 || !fs.existsSync(output)) {
-        console.error(errorOutput.slice(-3000));
-
-        if (!res.headersSent) {
-          res.status(500).json({
-            error: "Video işlenemedi. Sunucu işlem hatası."
-          });
-        }
-
-        return;
-      }
-
-      res.json({
-        success: true,
-        duration,
-        downloadUrl: `https://${req.get("host")}/download/${id}`
-      });
-    });
-  }
-);
+  });
+});
 
 // MP4 indirme
 app.get("/download/:id", (req, res) => {
@@ -277,7 +277,7 @@ app.get("/download/:id", (req, res) => {
 
 // Hata yönetimi
 app.use((err, req, res, next) => {
-  console.error(err);
+  console.error("Sunucu hatası:", err);
 
   if (!res.headersSent) {
     res.status(400).json({
@@ -289,5 +289,5 @@ app.use((err, req, res, next) => {
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
-  console.log("MuzanEditor server aktif: " + PORT);
+  console.log("MuzanEditor aktif:", PORT);
 });
