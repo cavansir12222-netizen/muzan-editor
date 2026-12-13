@@ -75,7 +75,7 @@ function getDuration(prompt, requested) {
     : 20;
 }
 
-// Basit FFmpeg efektleri
+// Geliştirilmiş otomatik edit motoru
 function makeFilters(prompt, format) {
   const p = prompt.toLowerCase();
 
@@ -88,43 +88,44 @@ function makeFilters(prompt, format) {
   }
 
   const filters = [
-    `scale=${width}:${height}:force_original_aspect_ratio=increase`,
+    `scale=${width}:${height}:force_original_aspect_ratio=increase:flags=fast_bilinear`,
     `crop=${width}:${height}`,
     "setsar=1",
-    "fps=30"
+    "fps=30",
+    "eq=contrast=1.12:saturation=1.18:brightness=-0.015",
+    "unsharp=5:5:0.7:3:3:0.3",
+    "vignette=PI/5"
   ];
 
-  if (/siyah.?beyaz|black.?white|black and white/.test(p)) {
+  if (/siyah.?beyaz|black.?white|black and white/.test(p))
     filters.push("hue=s=0");
-  }
 
-  if (/sinematik|cinematic|kontrast/.test(p)) {
-    filters.push("eq=contrast=1.15:saturation=1.15:brightness=-0.02");
-  }
+  if (/sinematik|cinematic|dark|karanlık/.test(p))
+    filters.push("colorbalance=rs=0.04:bs=-0.03");
 
-  if (/keskin|sharp/.test(p)) {
-    filters.push("unsharp=5:5:0.8:3:3:0.4");
-  }
+  if (/keskin|sharp/.test(p))
+    filters.push("unsharp=7:7:1.0:5:5:0.5");
 
-  if (/bulanık|blur/.test(p)) {
+  if (/bulanık|blur/.test(p))
     filters.push("gblur=sigma=1");
-  }
 
-  if (/ayna|mirror/.test(p)) {
+  if (/ayna|mirror/.test(p))
     filters.push("hflip");
+
+  if (/zoom|yakınlaş/.test(p)) {
+    filters.push(
+      `zoompan=z='min(zoom+0.001,1.06)':d=1:s=${width}x${height}:fps=30`
+    );
   }
 
-  if (/ters|reverse/.test(p)) {
-    // Reverse efekti 512 MB RAM sınırında bellek taşmasına yol açabilir.
-  }
+  if (/flash|flaş/.test(p))
+    filters.push("eq=brightness=0.06");
 
-  if (/yavaş|slow motion|slowmo/.test(p)) {
-    filters.push("setpts=1.25*PTS");
-  }
+  if (/shake|sarsıntı/.test(p))
+    filters.push("rotate=0.006*sin(2*PI*t*3):c=black");
 
-  if (/hızlı|fast motion|speed up/.test(p)) {
-    filters.push("setpts=0.75*PTS");
-  }
+  if (/ters|reverse/.test(p))
+    console.log("Reverse isteği algılandı; güvenli segmentli reverse henüz uygulanmıyor.");
 
   return filters.join(",");
 }
