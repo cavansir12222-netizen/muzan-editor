@@ -115,7 +115,7 @@ function makeFilters(prompt, format) {
   }
 
   if (/ters|reverse/.test(p)) {
-    filters.push("reverse");
+    // Reverse efekti 512 MB RAM sınırında bellek taşmasına yol açabilir.
   }
 
   if (/yavaş|slow motion|slowmo/.test(p)) {
@@ -173,7 +173,14 @@ app.post("/generate", upload.any(), (req, res) => {
   const id = crypto.randomUUID();
   const output = path.join(OUTPUTS, id + ".mp4");
 
-  const args = ["-y", "-i", video.path];
+  const args = [
+    "-y",
+    "-threads", "1",
+    "-filter_threads", "1",
+    "-filter_complex_threads", "1",
+    "-t", String(duration),
+    "-i", video.path
+  ];
 
   if (audio) {
     args.push("-stream_loop", "-1", "-i", audio.path);
@@ -183,6 +190,7 @@ app.post("/generate", upload.any(), (req, res) => {
     "-map", "0:v:0",
     "-vf", makeFilters(prompt, format),
     "-c:v", "libx264",
+    "-threads", "1",
     "-preset", "ultrafast",
     "-crf", "23",
     "-pix_fmt", "yuv420p"
