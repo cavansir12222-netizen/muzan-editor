@@ -1,4 +1,3 @@
-
 const express = require("express");
 const multer = require("multer");
 const ffmpeg = require("ffmpeg-static");
@@ -12,7 +11,6 @@ const app = express();
 app.use(express.json());
 app.set("trust proxy", 1);
 
-// CORS
 app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -22,7 +20,6 @@ app.use((req, res, next) => {
   next();
 });
 
-// Klasörler
 const ROOT = "/tmp/muzan-editor";
 const UPLOADS = path.join(ROOT, "uploads");
 const OUTPUTS = path.join(ROOT, "outputs");
@@ -30,7 +27,8 @@ const OUTPUTS = path.join(ROOT, "outputs");
 fs.mkdirSync(UPLOADS, { recursive: true });
 fs.mkdirSync(OUTPUTS, { recursive: true });
 
-// Dosya yükleme: MIME ve uzantı filtresi YOK
+const jobs = new Map();
+
 const storage = multer.diskStorage({
   destination: (req, file, cb) => cb(null, UPLOADS),
   filename: (req, file, cb) => {
@@ -58,7 +56,6 @@ app.get("/test-ai", (req, res) => {
   });
 });
 
-// Süre belirleme
 function getDuration(prompt, requested) {
   const number = Number(requested);
 
@@ -75,7 +72,6 @@ function getDuration(prompt, requested) {
     : 20;
 }
 
-// Geliştirilmiş otomatik edit motoru
 function makeFilters(prompt, format) {
   const p = prompt.toLowerCase();
 
@@ -125,12 +121,11 @@ function makeFilters(prompt, format) {
     filters.push("rotate=0.006*sin(2*PI*t*3):c=black");
 
   if (/ters|reverse/.test(p))
-    console.log("Reverse isteği algılandı; güvenli segmentli reverse henüz uygulanmıyor.");
+    console.log("Reverse isteği algılandı; henüz uygulanmıyor.");
 
   return filters.join(",");
 }
 
-// Dosya temizliği
 function removeFile(file) {
   if (!file?.path) return;
 
@@ -139,7 +134,16 @@ function removeFile(file) {
   } catch (_) {}
 }
 
-// Video oluşturma
+function parseTime(value) {
+  const match = String(value).match(/(\d+):(\d+):([\d.]+)/);
+  if (!match) return 0;
+
+  return Number(match[1]) * 3600 +
+    Number(match[2]) * 60 +
+    Number(match[3]);
+}
+
+// Yeni işlem başlat
 app.post("/generate", upload.any(), (req, res) => {
   const files = req.files || [];
 
@@ -149,7 +153,7 @@ app.post("/generate", upload.any(), (req, res) => {
   if (!video) {
     files.forEach(removeFile);
     return res.status(400).json({
-      error: "Video dosyası bulunamadı. Form alanı video olmalı."
+      error: "Video dosyası bulunamadı."
     });
   }
 
@@ -173,6 +177,18 @@ app.post("/generate", upload.any(), (req, res) => {
   const duration = getDuration(prompt, req.body.duration);
   const id = crypto.randomUUID();
   const output = path.join(OUTPUTS, id + ".mp4");
+
+  const job = {
+    id,
+    status: "processing",
+    progress: 0,
+    duration,
+    error: null,
+    downloadUrl: null,
+    createdAt: Date.now()
+  };
+
+  jobs.set(id, job);
 
   const args = [
     "-y",
@@ -208,64 +224,128 @@ app.post("/generate", upload.any(), (req, res) => {
     "-b:a", "160k",
     "-t", String(duration),
     "-movflags", "+faststart",
+    "-progress", "pipe:1",
+    "-nostats",
     output
   );
 
   console.log("Video işleme başladı:", video.originalname);
   console.log("Müzik:", audio ? audio.originalname : "Orijinal ses");
+  console.log("İşlem ID:", id);
   console.log("Süre:", duration);
 
   let errorOutput = "";
+  let progressBuffer = "";
   let finished = false;
 
-  const process = spawn(ffmpeg, args);
+  const ff = spawn(ffmpeg, args);
 
   function cleanup() {
     files.forEach(removeFile);
   }
 
-  process.stderr.on("data", data => {
-    errorOutput += data.toString();
-  });
+  ff.stdout.on("data", data => {
+    progressBuffer += data.toString();
 
-  process.on("error", error => {
-    if (finished) return;
-    finished = true;
-    cleanup();
+    const lines = progressBuffer.split(/\r?\n/);
+    progressBuffer = lines.pop() || "";
 
-    console.error(error);
+    for (const line of lines) {
+      const separator = line.indexOf("=");
+      if (separator < 0) continue;
 
-    if (!res.headersSent) {
-      res.status(500).json({
-        error: "FFmpeg başlatılamadı."
-      });
+      const key = line.slice(0, separator);
+      const value = line.slice(separator + 1);
+
+      let seconds = 0;
+
+      if (key === "out_time_us" || key === "out_time_ms") {
+        seconds = Number(value) / 1000000;
+      } else if (key === "out_time") {
+        seconds = parseTime(value);
+      }
+
+      if (seconds > 0 && job.status === "processing") {
+        const percent = Math.floor((seconds / duration) * 100);
+        job.progress = Math.min(99, Math.max(job.progress, percent));
+      }
     }
   });
 
-  process.on("close", code => {
+  ff.stderr.on("data", data => {
+    errorOutput += data.toString();
+    if (errorOutput.length > 12000) {
+      errorOutput = errorOutput.slice(-12000);
+    }
+  });
+
+  ff.on("error", error => {
     if (finished) return;
     finished = true;
+
+    cleanup();
+    job.status = "error";
+    job.error = "FFmpeg başlatılamadı: " + error.message;
+
+    console.error(job.error);
+  });
+
+  ff.on("close", code => {
+    if (finished) return;
+    finished = true;
+
     cleanup();
 
     if (code !== 0 || !fs.existsSync(output)) {
-      console.error(errorOutput.slice(-3000));
+      job.status = "error";
+      job.error = "Video işlenemedi. Sunucu işlem hatası.";
 
-      if (!res.headersSent) {
-        res.status(500).json({
-          error: "Video işlenemedi. Sunucu işlem hatası."
-        });
-      }
-
+      console.error("FFmpeg hatası:", errorOutput.slice(-3000));
       return;
     }
 
-    console.log("Video tamamlandı:", id);
+    job.status = "done";
+    job.progress = 100;
+    job.downloadUrl = `https://${req.get("host")}/download/${id}`;
 
-    res.json({
-      success: true,
-      duration,
-      downloadUrl: `https://${req.get("host")}/download/${id}`
+    console.log("Video tamamlandı:", id);
+  });
+
+  // İstemciye hemen işlem kimliği döndür
+  res.status(202).json({
+    success: true,
+    id,
+    status: job.status,
+    duration,
+    statusUrl: `/status/${id}`
+  });
+});
+
+// İşlem durumunu ve gerçek ilerlemeyi getir
+app.get("/status/:id", (req, res) => {
+  const id = req.params.id;
+
+  if (!/^[a-f0-9-]{36}$/i.test(id)) {
+    return res.status(400).json({
+      error: "Geçersiz işlem kimliği."
     });
+  }
+
+  const job = jobs.get(id);
+
+  if (!job) {
+    return res.status(404).json({
+      error: "İşlem bulunamadı veya sunucu yeniden başlatıldı."
+    });
+  }
+
+  res.json({
+    id: job.id,
+    status: job.status,
+    progress: job.progress,
+    duration: job.duration,
+    error: job.error,
+    downloadUrl: job.downloadUrl
   });
 });
 
@@ -273,6 +353,12 @@ app.post("/generate", upload.any(), (req, res) => {
 app.get("/download/:id", (req, res) => {
   if (!/^[a-f0-9-]{36}$/i.test(req.params.id)) {
     return res.status(400).send("Geçersiz dosya kimliği.");
+  }
+
+  const job = jobs.get(req.params.id);
+
+  if (job && job.status !== "done") {
+    return res.status(409).send("Video henüz hazır değil.");
   }
 
   const file = path.join(OUTPUTS, req.params.id + ".mp4");
@@ -283,6 +369,17 @@ app.get("/download/:id", (req, res) => {
 
   res.download(file, "MuzanEditor.mp4");
 });
+
+// Eski işleri bellekten temizle
+setInterval(() => {
+  const cutoff = Date.now() - 6 * 60 * 60 * 1000;
+
+  for (const [id, job] of jobs.entries()) {
+    if (job.createdAt < cutoff) {
+      jobs.delete(id);
+    }
+  }
+}, 30 * 60 * 1000).unref();
 
 // Hata yönetimi
 app.use((err, req, res, next) => {
