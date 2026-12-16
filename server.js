@@ -4,7 +4,11 @@ const ffmpeg = require("ffmpeg-static");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
-const { spawn } = require("child_process");
+const config = require("./lib/config");
+const pipeline = require("./lib/pipeline");
+const render = require("./lib/render");
+const { limiter } = require("./lib/limiter");
+const media = require("./lib/ffmpeg");
 
 const app = express();
 
@@ -20,9 +24,9 @@ app.use((req, res, next) => {
   next();
 });
 
-const ROOT = "/tmp/muzan-editor";
-const UPLOADS = path.join(ROOT, "uploads");
-const OUTPUTS = path.join(ROOT, "outputs");
+const ROOT = config.ROOT;
+const UPLOADS = config.UPLOADS;
+const OUTPUTS = config.OUTPUTS;
 
 fs.mkdirSync(UPLOADS, { recursive: true });
 fs.mkdirSync(OUTPUTS, { recursive: true });
@@ -40,7 +44,7 @@ const storage = multer.diskStorage({
 const upload = multer({
   storage,
   limits: {
-    fileSize: 500 * 1024 * 1024,
+    fileSize: config.MAX_UPLOAD_BYTES,
     files: 5
   }
 });
@@ -97,7 +101,7 @@ function makeFilters(prompt, format) {
     filters.push("hue=s=0");
 
   if (/sinematik|cinematic|dark|karanlık/.test(p))
-    filters.push("colorbalance=rs=0.04:bs=-0.03");
+    filters.push("format=rgb24,colorcorrect=rl=0.04:bl=-0.03,format=yuv420p");
 
   if (/keskin|sharp/.test(p))
     filters.push("unsharp=7:7:1.0:5:5:0.5");
@@ -157,6 +161,13 @@ app.post("/generate", upload.any(), (req, res) => {
     });
   }
 
+  if (!video.size) {
+    files.forEach(removeFile);
+    return res.status(400).json({
+      error: "Video dosyası boş."
+    });
+  }
+
   if (!ffmpeg) {
     files.forEach(removeFile);
     return res.status(500).json({
@@ -185,131 +196,222 @@ app.post("/generate", upload.any(), (req, res) => {
     duration,
     error: null,
     downloadUrl: null,
-    createdAt: Date.now()
+    createdAt: Date.now(),
+    phase: "queued",
+    analysis: null,
+    plan: null,
+    planApplied: null,
+    beats: null,
+    analysisError: null
   };
 
   jobs.set(id, job);
-
-  const args = [
-    "-y",
-    "-threads", "1",
-    "-filter_threads", "1",
-    "-filter_complex_threads", "1",
-    "-t", String(duration),
-    "-i", video.path
-  ];
-
-  if (audio) {
-    args.push("-stream_loop", "-1", "-i", audio.path);
-  }
-
-  args.push(
-    "-map", "0:v:0",
-    "-vf", makeFilters(prompt, format),
-    "-c:v", "libx264",
-    "-threads", "1",
-    "-preset", "ultrafast",
-    "-crf", "23",
-    "-pix_fmt", "yuv420p"
-  );
-
-  if (audio) {
-    args.push("-map", "1:a:0");
-  } else {
-    args.push("-map", "0:a?");
-  }
-
-  args.push(
-    "-c:a", "aac",
-    "-b:a", "160k",
-    "-t", String(duration),
-    "-movflags", "+faststart",
-    "-progress", "pipe:1",
-    "-nostats",
-    output
-  );
-
-  console.log("Video işleme başladı:", video.originalname);
-  console.log("Müzik:", audio ? audio.originalname : "Orijinal ses");
-  console.log("İşlem ID:", id);
-  console.log("Süre:", duration);
-
-  let errorOutput = "";
-  let progressBuffer = "";
-  let finished = false;
-
-  const ff = spawn(ffmpeg, args);
 
   function cleanup() {
     files.forEach(removeFile);
   }
 
-  ff.stdout.on("data", data => {
-    progressBuffer += data.toString();
+  async function legacyRender(timeoutMs) {
+    const effectiveTimeout = Math.min(
+      config.TIMEOUTS.legacyRender,
+      Math.max(1, Math.floor(Number(timeoutMs) || config.TIMEOUTS.legacyRender))
+    );
 
-    const lines = progressBuffer.split(/\r?\n/);
-    progressBuffer = lines.pop() || "";
+    const args = [
+      "-y",
+      "-threads", "1",
+      "-filter_threads", "1",
+      "-filter_complex_threads", "1",
+      "-t", String(duration),
+      "-i", video.path
+    ];
 
-    for (const line of lines) {
-      const separator = line.indexOf("=");
-      if (separator < 0) continue;
-
-      const key = line.slice(0, separator);
-      const value = line.slice(separator + 1);
-
-      let seconds = 0;
-
-      if (key === "out_time_us" || key === "out_time_ms") {
-        seconds = Number(value) / 1000000;
-      } else if (key === "out_time") {
-        seconds = parseTime(value);
-      }
-
-      if (seconds > 0 && job.status === "processing") {
-        const percent = Math.floor((seconds / duration) * 100);
-        job.progress = Math.min(99, Math.max(job.progress, percent));
-      }
+    if (audio) {
+      args.push("-stream_loop", "-1", "-i", audio.path);
     }
-  });
 
-  ff.stderr.on("data", data => {
-    errorOutput += data.toString();
-    if (errorOutput.length > 12000) {
-      errorOutput = errorOutput.slice(-12000);
+    args.push(
+      "-map", "0:v:0",
+      "-vf", makeFilters(prompt, format),
+      "-c:v", "libx264",
+      "-threads", "1",
+      "-preset", "ultrafast",
+      "-crf", "23",
+      "-pix_fmt", "yuv420p"
+    );
+
+    if (audio) {
+      args.push("-map", "1:a:0");
+    } else {
+      args.push("-map", "0:a?");
     }
-  });
 
-  ff.on("error", error => {
-    if (finished) return;
-    finished = true;
+    args.push(
+      "-c:a", "aac",
+      "-b:a", "160k",
+      "-t", String(duration),
+      "-movflags", "+faststart",
+      "-progress", "pipe:1",
+      "-nostats",
+      output
+    );
 
-    cleanup();
-    job.status = "error";
-    job.error = "FFmpeg başlatılamadı: " + error.message;
+    let progressBuffer = "";
+    let result;
 
-    console.error(job.error);
-  });
+    try {
+      result = await media.runFfmpegLimited(limiter, args, {
+        timeoutMs: effectiveTimeout,
+        maxStderrBytes: 12000,
+        onStdout: chunk => {
+          progressBuffer += chunk;
+          const lines = progressBuffer.split(/\r?\n/);
+          progressBuffer = lines.pop() || "";
 
-  ff.on("close", code => {
-    if (finished) return;
-    finished = true;
+          for (const line of lines) {
+            const separator = line.indexOf("=");
+            if (separator < 0) continue;
 
-    cleanup();
+            const key = line.slice(0, separator);
+            const value = line.slice(separator + 1);
+            let seconds = 0;
 
-    if (code !== 0 || !fs.existsSync(output)) {
+            if (key === "out_time_us" || key === "out_time_ms") {
+              seconds = Number(value) / 1000000;
+            } else if (key === "out_time") {
+              seconds = parseTime(value);
+            }
+
+            if (seconds > 0 && job.status === "processing") {
+              const percent = Math.floor((seconds / duration) * 100);
+              job.progress = Math.min(99, Math.max(job.progress, percent));
+            }
+          }
+        }
+      });
+    } catch (error) {
+      cleanup();
       job.status = "error";
-      job.error = "Video işlenemedi. Sunucu işlem hatası.";
+      job.phase = "error";
+      job.error = "FFmpeg başlatılamadı: " + error.message;
+      console.error(job.error);
+      return;
+    }
 
-      console.error("FFmpeg hatası:", errorOutput.slice(-3000));
+    cleanup();
+
+    if (result.timedOut) {
+      try {
+        if (fs.existsSync(output)) fs.unlinkSync(output);
+      } catch (_) {}
+      job.status = "error";
+      job.phase = "error";
+      job.error = "Legacy render zaman aşımına uğradı (" + Math.round(effectiveTimeout / 1000) + " sn).";
+      console.error(job.error);
+      return;
+    }
+
+    if (result.code !== 0 || !fs.existsSync(output)) {
+      try {
+        if (fs.existsSync(output)) fs.unlinkSync(output);
+      } catch (_) {}
+      job.status = "error";
+      job.phase = "error";
+      job.error = "Video işlenemedi. Sunucu işlem hatası.";
+      console.error("FFmpeg hatası:", (result.stderr || "").slice(-3000));
       return;
     }
 
     job.status = "done";
+    job.phase = "done";
     job.progress = 100;
     job.downloadUrl = `https://${req.get("host")}/download/${id}`;
-
     console.log("Video tamamlandı:", id);
-  });
+  }
+
+  async function processJob() {
+    const deadline = Date.now() + config.TIMEOUTS.jobDeadline;
+    const remaining = () => deadline - Date.now();
+    const deadlineMessage = "İşlem toplam süre sınırını aştı (" + Math.round(config.TIMEOUTS.jobDeadline / 1000) + " sn).";
+    const failDeadline = message => {
+      cleanup();
+      try {
+        if (fs.existsSync(output)) fs.unlinkSync(output);
+      } catch (_) {}
+      job.status = "error";
+      job.phase = "error";
+      job.error = message || deadlineMessage;
+      console.error(job.error);
+    };
+
+    try {
+      await pipeline.analyzeAndPlan(job, {
+        video: video.path,
+        audio: audio ? audio.path : null,
+        prompt,
+        format,
+        duration
+      });
+    } catch (error) {
+      job.analysisError = "pipeline: " + (error && error.message ? error.message : String(error));
+      job.phase = "processing";
+    }
+
+    if (remaining() <= 0) {
+      failDeadline(deadlineMessage);
+      return;
+    }
+
+    const usePlan = config.RENDER_ENGINE === "plan" && job.plan;
+    if (usePlan) {
+      try {
+        await render.renderPlan({
+          video: video.path,
+          audio: audio ? audio.path : null,
+          plan: job.plan,
+          format,
+          duration,
+          output,
+          timeoutMs: Math.min(config.TIMEOUTS.render, remaining()),
+          hasAudio: Boolean(job.analysis && job.analysis.hasAudio),
+          onProgress: percent => {
+            if (percent > job.progress) job.progress = Math.min(99, percent);
+          }
+        });
+
+        cleanup();
+        job.status = "done";
+        job.phase = "done";
+        job.progress = 100;
+        job.planApplied = Array.isArray(job.plan.effects) ? job.plan.effects.slice() : [];
+        job.downloadUrl = `https://${req.get("host")}/download/${id}`;
+        console.log("Video tamamlandı (plan):", id);
+        return;
+      } catch (error) {
+        job.analysisError = (job.analysisError ? job.analysisError + "; " : "") + "planRender: " + error.message;
+        try {
+          if (fs.existsSync(output)) fs.unlinkSync(output);
+        } catch (_) {}
+        if (error && error.code === "RENDER_TIMEOUT") {
+          cleanup();
+          job.status = "error";
+          job.phase = "error";
+          job.error = error.message;
+          console.error(error.message);
+          return;
+        }
+        console.error("Plan render hatası, legacy'ye düşülüyor:", error.message);
+      }
+    }
+
+    const fallbackBudget = remaining();
+    if (fallbackBudget <= 0) {
+      failDeadline(deadlineMessage);
+      return;
+    }
+
+    await legacyRender(Math.min(config.TIMEOUTS.legacyRender, fallbackBudget));
+  }
 
   // İstemciye hemen işlem kimliği döndür
   res.status(202).json({
@@ -318,6 +420,21 @@ app.post("/generate", upload.any(), (req, res) => {
     status: job.status,
     duration,
     statusUrl: `/status/${id}`
+  });
+
+  console.log("Video işleme başladı:", video.originalname);
+  console.log("Müzik:", audio ? audio.originalname : "Orijinal ses");
+  console.log("İşlem ID:", id);
+  console.log("Süre:", duration);
+
+  processJob().catch(error => {
+    console.error("İşlem hatası:", error);
+    cleanup();
+    if (job.status !== "done") {
+      job.status = "error";
+      job.phase = "error";
+      job.error = error && error.message ? error.message : "Video işlenemedi.";
+    }
   });
 });
 
@@ -345,7 +462,18 @@ app.get("/status/:id", (req, res) => {
     progress: job.progress,
     duration: job.duration,
     error: job.error,
-    downloadUrl: job.downloadUrl
+    downloadUrl: job.downloadUrl,
+    phase: job.phase || null,
+    analysisError: job.analysisError || null,
+    plan: job.plan
+      ? {
+          version: job.plan.version,
+          effects: job.plan.effects,
+          speed: job.plan.speed,
+          bpm: job.plan.beatSync ? job.plan.beatSync.bpm : null,
+          source: job.plan.source
+        }
+      : null
   });
 });
 
@@ -385,11 +513,17 @@ setInterval(() => {
 app.use((err, req, res, next) => {
   console.error("Sunucu hatası:", err);
 
-  if (!res.headersSent) {
-    res.status(400).json({
-      error: err.message || "İstek işlenemedi."
+  if (res.headersSent) return;
+
+  if (err && err.code === "LIMIT_FILE_SIZE") {
+    return res.status(413).json({
+      error: "Dosya çok büyük. Maksimum " + Math.round(config.MAX_UPLOAD_BYTES / 1048576) + " MB."
     });
   }
+
+  res.status(400).json({
+    error: err.message || "İstek işlenemedi."
+  });
 });
 
 const PORT = process.env.PORT || 3000;
