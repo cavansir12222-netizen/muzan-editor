@@ -186,6 +186,10 @@ app.post("/generate", upload.any(), (req, res) => {
   }
 
   const duration = getDuration(prompt, req.body.duration);
+  const explicitNumber = Number(req.body.duration);
+  const explicitDuration = Number.isFinite(explicitNumber) && explicitNumber > 0
+    ? Math.min(config.MAX_DURATION, Math.max(1, explicitNumber))
+    : null;
   const id = crypto.randomUUID();
   const output = path.join(OUTPUTS, id + ".mp4");
 
@@ -201,6 +205,7 @@ app.post("/generate", upload.any(), (req, res) => {
     analysis: null,
     plan: null,
     planApplied: null,
+    edit: null,
     beats: null,
     analysisError: null
   };
@@ -216,13 +221,17 @@ app.post("/generate", upload.any(), (req, res) => {
       config.TIMEOUTS.legacyRender,
       Math.max(1, Math.floor(Number(timeoutMs) || config.TIMEOUTS.legacyRender))
     );
+    const renderDuration = Math.min(
+      config.MAX_DURATION,
+      Math.max(0.5, Number(job.duration) || duration)
+    );
 
     const args = [
       "-y",
       "-threads", "1",
       "-filter_threads", "1",
       "-filter_complex_threads", "1",
-      "-t", String(duration),
+      "-t", String(renderDuration),
       "-i", video.path
     ];
 
@@ -249,7 +258,7 @@ app.post("/generate", upload.any(), (req, res) => {
     args.push(
       "-c:a", "aac",
       "-b:a", "160k",
-      "-t", String(duration),
+      "-t", String(renderDuration),
       "-movflags", "+faststart",
       "-progress", "pipe:1",
       "-nostats",
@@ -283,7 +292,7 @@ app.post("/generate", upload.any(), (req, res) => {
             }
 
             if (seconds > 0 && job.status === "processing") {
-              const percent = Math.floor((seconds / duration) * 100);
+              const percent = Math.floor((seconds / renderDuration) * 100);
               job.progress = Math.min(99, Math.max(job.progress, percent));
             }
           }
@@ -344,13 +353,32 @@ app.post("/generate", upload.any(), (req, res) => {
       console.error(job.error);
     };
 
+    let targetDuration = duration;
+    let audioDuration = null;
+
+    if (audio) {
+      try {
+        const audioMeta = await media.probe(audio.path, config.TIMEOUTS.probe);
+        if (audioMeta && Number(audioMeta.duration) > 0) audioDuration = Number(audioMeta.duration);
+      } catch (error) {
+        job.analysisError = "audioProbe: " + error.message;
+      }
+    }
+
+    if (audioDuration !== null) {
+      const cap = explicitDuration !== null ? Math.min(explicitDuration, audioDuration) : audioDuration;
+      targetDuration = Number(Math.min(config.MAX_DURATION, Math.max(0.5, cap)).toFixed(3));
+    }
+    job.duration = targetDuration;
+
     try {
       await pipeline.analyzeAndPlan(job, {
         video: video.path,
         audio: audio ? audio.path : null,
         prompt,
         format,
-        duration
+        duration: targetDuration,
+        audioDuration
       });
     } catch (error) {
       job.analysisError = "pipeline: " + (error && error.message ? error.message : String(error));
@@ -362,7 +390,62 @@ app.post("/generate", upload.any(), (req, res) => {
       return;
     }
 
-    const usePlan = config.RENDER_ENGINE === "plan" && job.plan;
+    const editReady = Boolean(
+      config.AUTO_EDIT &&
+      job.plan &&
+      job.plan.edl &&
+      Array.isArray(job.plan.edl.segments) &&
+      job.plan.edl.segments.length > 0
+    );
+
+    if (editReady) {
+      try {
+        const editInfo = await render.renderEditPlan({
+          video: video.path,
+          audio: audio ? audio.path : null,
+          plan: job.plan,
+          format,
+          output,
+          timeoutMs: Math.min(config.TIMEOUTS.render, remaining()),
+          hasAudio: Boolean(job.analysis && job.analysis.hasAudio),
+          onProgress: percent => {
+            if (percent > job.progress) job.progress = Math.min(99, percent);
+          }
+        });
+
+        cleanup();
+        job.status = "done";
+        job.phase = "done";
+        job.progress = 100;
+        job.planApplied = Array.isArray(job.plan.effects) ? job.plan.effects.slice() : [];
+        job.edit = {
+          targetDuration: editInfo.targetDuration,
+          duration: editInfo.duration,
+          segments: editInfo.segments,
+          applied: editInfo.applied,
+          audioSource: editInfo.audioSource
+        };
+        job.downloadUrl = `https://${req.get("host")}/download/${id}`;
+        console.log("Video tamamlandı (edit):", id, "süre:", editInfo.duration);
+        return;
+      } catch (error) {
+        job.analysisError = (job.analysisError ? job.analysisError + "; " : "") + "planRender: " + error.message;
+        try {
+          if (fs.existsSync(output)) fs.unlinkSync(output);
+        } catch (_) {}
+        if (error && error.code === "RENDER_TIMEOUT") {
+          cleanup();
+          job.status = "error";
+          job.phase = "error";
+          job.error = error.message;
+          console.error(error.message);
+          return;
+        }
+        console.error("EDL render hatası, legacy'ye düşülüyor:", error.message);
+      }
+    }
+
+    const usePlan = !editReady && config.RENDER_ENGINE === "plan" && job.plan;
     if (usePlan) {
       try {
         await render.renderPlan({
@@ -370,7 +453,7 @@ app.post("/generate", upload.any(), (req, res) => {
           audio: audio ? audio.path : null,
           plan: job.plan,
           format,
-          duration,
+          duration: targetDuration,
           output,
           timeoutMs: Math.min(config.TIMEOUTS.render, remaining()),
           hasAudio: Boolean(job.analysis && job.analysis.hasAudio),
@@ -471,9 +554,21 @@ app.get("/status/:id", (req, res) => {
           effects: job.plan.effects,
           speed: job.plan.speed,
           bpm: job.plan.beatSync ? job.plan.beatSync.bpm : null,
-          source: job.plan.source
+          source: job.plan.source,
+          targetDuration: job.plan.edl ? job.plan.edl.targetDuration : null
         }
-      : null
+      : null,
+    edit: job.edit || (job.plan && job.plan.edl
+      ? {
+          targetDuration: job.plan.edl.targetDuration,
+          beatAligned: job.plan.edl.beatAligned,
+          bpm: job.plan.edl.bpm,
+          segments: job.plan.edl.segments.length,
+          musicOffset: job.plan.edl.musicOffset,
+          applied: job.plan.edl.applied,
+          safety: job.plan.edl.safety
+        }
+      : null)
   });
 });
 

@@ -40,6 +40,7 @@ test("HTTP integration (Phase 1)", async t => {
 
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "muzan-int-"));
   const fixtures = h.makeFixtures(path.join(temp, "fixtures"));
+  const click2 = h.writeClickWav(path.join(temp, "click-2s.wav"), { seconds: 2, bpm: 120 });
   const main = h.startServer({
     cwd: REPO_ROOT,
     env: {},
@@ -82,6 +83,50 @@ test("HTTP integration (Phase 1)", async t => {
         assert.ok(streams.audio > 0);
         assert.ok(Math.abs(streams.video - streams.audio) <= 0.15, `A/V fark: ${streams.video} vs ${streams.audio}`);
       }
+    });
+
+    await t.test("audio length sets edit length when duration is omitted", async () => {
+      const { id, job } = await runJob(main.api, {
+        video: fixtures.sample,
+        audio: click2,
+        prompt: "zoom color grade",
+        format: "tiktok"
+      });
+
+      assert.strictEqual(job.status, "done", JSON.stringify(job));
+      assert.strictEqual(job.error, null);
+      assert.strictEqual(job.duration, 2);
+      assert.ok(job.plan && Array.isArray(job.plan.effects));
+      assert.ok(job.edit, "edit özeti dönmeli");
+      assert.ok(Math.abs(job.edit.targetDuration - 2) <= 0.01, "hedef ses süresi olmalı: " + job.edit.targetDuration);
+      assert.ok(job.edit.segments >= 1);
+
+      const out = path.join(temp, "out-audio-duration.mp4");
+      await downloadToFile(main.api, id, out);
+      const meta = await h.probeFile(out);
+      assert.strictEqual(meta.hasVideo, true);
+      assert.strictEqual(meta.hasAudio, true);
+      assert.ok(meta.duration >= 1.6 && meta.duration <= 2.35, "edit 2 sn olmalı: " + meta.duration);
+      const streams = await h.probeStreams(out);
+      assert.ok(streams.video > 0 && streams.audio > 0);
+      assert.ok(Math.abs(streams.video - streams.audio) <= 0.25, `A/V fark: ${streams.video} vs ${streams.audio}`);
+    });
+
+    await t.test("original video audio is kept with EDL cuts", async () => {
+      const { id, job } = await runJob(main.api, {
+        video: fixtures.sample,
+        prompt: "zoom color grade",
+        format: "tiktok",
+        duration: 2
+      });
+      assert.strictEqual(job.status, "done", JSON.stringify(job));
+      assert.strictEqual(job.edit && job.edit.audioSource, "original");
+      const out = path.join(temp, "out-original-audio.mp4");
+      await downloadToFile(main.api, id, out);
+      const meta = await h.probeFile(out);
+      assert.strictEqual(meta.hasVideo, true);
+      assert.strictEqual(meta.hasAudio, true);
+      assert.ok(meta.duration >= 1.6 && meta.duration <= 2.35, "süre 2 sn olmalı: " + meta.duration);
     });
 
     await t.test("0 byte video -> 400", async () => {
